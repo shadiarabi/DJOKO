@@ -71,6 +71,7 @@ async function auditLog(action, entity, entityRef, details, oldVal=null, newVal=
 window.renderAuditLog = async function() {
   const tb = el('audit-tb')
   if(!tb) return
+  if(!el('page-auditlog').classList.contains('active')) return
   tb.innerHTML = '<tr><td colspan="6" style="text-align:center;padding:20px"><div class="spinner"></div></td></tr>'
   const userFilter = el('audit-filter-user')?.value || ''
   const entityFilter = el('audit-filter-entity')?.value || ''
