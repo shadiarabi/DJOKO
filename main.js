@@ -2685,14 +2685,21 @@ async function initApp() {
 
 // ── BOOT: check session, show login or app ─────────────────
 ;(function boot(){
-  const sess = getSession()
-  if(sess && sess.username) {
-    currentUser = sess
-    el('login-screen').style.display = 'none'
-    updateUserBadge()
-    initApp()
-  } else {
-    el('login-screen').style.display = 'flex'
+  try {
+    const sess = getSession()
+    if(sess && sess.username && sess.display_name) {
+      currentUser = sess
+      el('login-screen').style.display = 'none'
+      updateUserBadge()
+      initApp()
+    } else {
+      clearSession()
+      el('login-screen').style.display = 'flex'
+    }
+  } catch(e) {
+    console.error('Boot error:', e)
+    clearSession()
+    try { el('login-screen').style.display = 'flex' } catch(e2){}
   }
 })()
 window.editPurchase = async function(id) {
