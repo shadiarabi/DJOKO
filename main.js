@@ -1,10 +1,120 @@
-// DJOKO Accounting v2.5 - fixed line calculation
+// DJOKO Accounting v2.6 - with Audit Log
 import { createClient } from '@supabase/supabase-js'
 import { jsPDF } from 'jspdf'
 
 const SURL = 'https://nlhllkpuqvtllpiginyn.supabase.co'
 const SKEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im5saGxsa3B1cXZ0bGxwaWdpbnluIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODExMDk5NjAsImV4cCI6MjA5NjY4NTk2MH0.eoUxK5D2oF-ybpnpktw7vHjS0_1aWPVyPuoEKfQXw7M'
 const sb = createClient(SURL, SKEY)
+
+// ── SESSION / LOGIN ───────────────────────────────────────
+let currentUser = null  // { username, display_name, role }
+
+function getSession() {
+  try { const s = localStorage.getItem('djoko_session'); return s ? JSON.parse(s) : null } catch(e){ return null }
+}
+function saveSession(u) {
+  try { localStorage.setItem('djoko_session', JSON.stringify(u)) } catch(e){}
+}
+function clearSession() {
+  try { localStorage.removeItem('djoko_session') } catch(e){}
+}
+
+window.doLogin = async function() {
+  const username = el('login-user')?.value?.trim()
+  const password = el('login-pass')?.value?.trim()
+  const errEl = el('login-err')
+  if(!username || !password) { if(errEl) errEl.textContent='Enter username and password'; return }
+  const {data, error} = await sb.from('app_users').select('username,display_name,role').eq('username', username).eq('password_hash', password).single()
+  if(error || !data) { if(errEl) errEl.textContent='Wrong username or password'; return }
+  currentUser = data
+  saveSession(data)
+  el('login-screen').style.display = 'none'
+  el('app-main').style.display = 'flex'
+  updateUserBadge()
+  await initApp()
+}
+
+window.doLogout = function() {
+  clearSession()
+  currentUser = null
+  el('login-screen').style.display = 'flex'
+  el('app-main').style.display = 'none'
+  if(el('login-pass')) el('login-pass').value = ''
+  if(el('login-err')) el('login-err').textContent = ''
+}
+
+function updateUserBadge() {
+  const badge = el('user-badge')
+  if(badge && currentUser) badge.textContent = '👤 ' + currentUser.display_name
+}
+
+// ── AUDIT LOG ─────────────────────────────────────────────
+let auditLogs = []
+
+async function auditLog(action, entity, entityRef, details, oldVal=null, newVal=null) {
+  if(!currentUser) return
+  const entry = {
+    user_name: currentUser.display_name,
+    action,       // 'CREATE', 'UPDATE', 'DELETE'
+    entity,       // 'Invoice', 'Purchase', 'Product', 'Customer', etc.
+    entity_ref: entityRef || null,
+    details: details || null,
+    old_value: oldVal ? JSON.stringify(oldVal) : null,
+    new_value: newVal ? JSON.stringify(newVal) : null
+  }
+  try {
+    await sb.from('audit_log').insert(entry)
+  } catch(e) { console.warn('Audit log failed:', e) }
+}
+
+window.renderAuditLog = async function() {
+  const tb = el('audit-tb')
+  if(!tb) return
+  tb.innerHTML = '<tr><td colspan="6" style="text-align:center;padding:20px"><div class="spinner"></div></td></tr>'
+  const userFilter = el('audit-filter-user')?.value || ''
+  const entityFilter = el('audit-filter-entity')?.value || ''
+  const dateFrom = el('audit-from')?.value || ''
+  const dateTo = el('audit-to')?.value || ''
+
+  let query = sb.from('audit_log').select('*').order('created_at', {ascending: false}).limit(500)
+  if(userFilter) query = query.eq('user_name', userFilter)
+  if(entityFilter) query = query.eq('entity', entityFilter)
+  if(dateFrom) query = query.gte('created_at', dateFrom + 'T00:00:00')
+  if(dateTo) query = query.lte('created_at', dateTo + 'T23:59:59')
+
+  const {data, error} = await query
+  if(error) { tb.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--red);padding:20px">Error loading audit log</td></tr>'; return }
+  auditLogs = data || []
+  if(!auditLogs.length) { tb.innerHTML = '<tr class="erow"><td colspan="6">No audit records found</td></tr>'; return }
+
+  const actionColor = {CREATE:'#16A34A', UPDATE:'#2563EB', DELETE:'#DC2626'}
+  const actionBg = {CREATE:'#DCFCE7', UPDATE:'#DBEAFE', DELETE:'#FEE2E2'}
+  tb.innerHTML = auditLogs.map(a => {
+    const dt = new Date(a.created_at)
+    const dateStr = dt.toLocaleDateString('en-GB', {day:'2-digit',month:'short',year:'numeric'})
+    const timeStr = dt.toLocaleTimeString('en-GB', {hour:'2-digit',minute:'2-digit',second:'2-digit'})
+    const col = actionColor[a.action] || '#6B7280'
+    const bg = actionBg[a.action] || '#F3F4F6'
+    let detailHtml = a.details || '—'
+    return `<tr>
+      <td style="font-size:11px;white-space:nowrap"><strong>${dateStr}</strong><br><span style="color:var(--tx2)">${timeStr}</span></td>
+      <td><span style="display:inline-flex;align-items:center;gap:4px;background:#EFF6FF;color:#1D4ED8;padding:3px 8px;border-radius:5px;font-size:11px;font-weight:700">👤 ${a.user_name}</span></td>
+      <td><span style="display:inline-flex;align-items:center;padding:2px 8px;border-radius:10px;font-size:10px;font-weight:700;background:${bg};color:${col}">${a.action}</span></td>
+      <td style="font-size:11px;font-weight:600">${a.entity}<br><code style="font-size:10px;color:var(--tx2)">${a.entity_ref||''}</code></td>
+      <td style="font-size:11px;max-width:260px">${detailHtml}</td>
+      <td style="text-align:center">${(a.old_value||a.new_value)?`<button class="btn sm ghost" onclick="showAuditDetail('${a.id}')" style="font-size:10px">Details</button>`:''}</td>
+    </tr>`
+  }).join('')
+}
+
+window.showAuditDetail = function(id) {
+  const a = auditLogs.find(x=>x.id===id)
+  if(!a) return
+  let msg = ''
+  if(a.old_value) { try { msg += 'BEFORE:\n'+JSON.stringify(JSON.parse(a.old_value), null, 2)+'\n\n' } catch(e){ msg += 'BEFORE: '+a.old_value+'\n\n' } }
+  if(a.new_value) { try { msg += 'AFTER:\n'+JSON.stringify(JSON.parse(a.new_value), null, 2) } catch(e){ msg += 'AFTER: '+a.new_value } }
+  alert(msg || 'No detail available')
+}
 
 // ── CURRENCIES & RATES ────────────────────────────────────
 const CURS = {
@@ -630,7 +740,9 @@ window.saveCust = async function() {
 }
 window.delCust = async function(id) {
   if(!confirm('Delete?'))return
+  const c=customers.find(x=>x.id===id)
   await sb.from('customers').delete().eq('id',id)
+  await auditLog('DELETE', 'Customer', c?.name, `Customer "${c?.name}" deleted`)
   customers=customers.filter(c=>c.id!==id); renderCustomers(); toast('Deleted')
 }
 window.editCust = function(id) {
@@ -658,6 +770,7 @@ window.saveCust = async function() {
     if(error)return toast('Error: '+error.message,false)
     customers.push({...data,totalInvoiced:bal,totalPaid:0,balance:bal})
   }
+  await auditLog(editId?'UPDATE':'CREATE', 'Customer', row.name, `Customer "${row.name}" ${editId?'updated':'created'}`)
   renderCustomers(); renderDash(); closeModal('mo-customer'); saved(); toast(editId?'Customer updated':'Customer added')
   ;['cl-name','cl-email','cl-phone','cl-addr','cl-bal'].forEach(id=>el(id).value='')
   el('mo-customer').querySelector('.mf button:last-child').textContent='Save customer'
@@ -675,7 +788,9 @@ window.saveSupp = async function() {
 }
 window.delSupp = async function(id) {
   if(!confirm('Delete?'))return
+  const s=suppliers.find(x=>x.id===id)
   await sb.from('suppliers').delete().eq('id',id)
+  await auditLog('DELETE', 'Supplier', s?.name, `Supplier "${s?.name}" deleted`)
   suppliers=suppliers.filter(s=>s.id!==id); renderSuppliers(); toast('Deleted')
 }
 window.editSupp = function(id) {
@@ -702,6 +817,7 @@ window.saveSupp = async function() {
     if(error)return toast('Error: '+error.message,false)
     suppliers.push({...data,totalPurchased:bal,totalPaid:0,owed:bal})
   }
+  await auditLog(editId?'UPDATE':'CREATE', 'Supplier', row.name, `Supplier "${row.name}" ${editId?'updated':'created'}`)
   renderSuppliers(); renderDash(); closeModal('mo-supplier'); saved(); toast(editId?'Supplier updated':'Supplier added')
   ;['su-name','su-email','su-phone','su-addr','su-bal'].forEach(id=>el(id).value='')
   el('mo-supplier').querySelector('.mf button:last-child').textContent='Save supplier'
@@ -731,6 +847,7 @@ window.saveStock = async function() {
     if(error)return toast('Error: '+error.message,false)
     products.push(data)
   }
+  await auditLog(editId?'UPDATE':'CREATE', 'Product', row.code||row.name, `Product "${row.name}" ${editId?'updated':'created'} — qty: ${row.qty}, cost: ${row.cost_price}, price: ${row.sell_price}`)
   renderStock(); renderStockStats(); renderDash()
   closeModal('mo-stock'); saved(); toast(editId?'Product updated':'Product added')
   ;['sk-code','sk-name','sk-cat','sk-qty','sk-reorder','sk-cost','sk-price'].forEach(id=>el(id).value='')
@@ -802,6 +919,7 @@ window.saveStockAdjustment = async function() {
   // Update in memory
   p.qty = newQty
 
+  await auditLog('UPDATE', 'StockAdjustment', p.code||p.name, `Stock adjusted for "${p.name}": ${oldQty} → ${newQty} (${diff > 0 ? '+' : ''}${diff}) — ${reason}`)
   renderStock(); renderStockStats(); renderDash()
   closeModal('mo-stockadj'); saved()
   toast(`✓ Stock adjusted: ${p.name} ${diff > 0 ? '+' : ''}${diff} units`, true)
@@ -882,6 +1000,7 @@ window.saveSuppAdjustment = async function() {
   s.totalPurchased = (s.totalPurchased||0) + diff
   s.owed = newBal
 
+  await auditLog('UPDATE', 'SupplierAdjustment', s.name, `Balance adjusted for "${s.name}": ${fmt(oldBal)} → ${fmt(newBal)} (${diff > 0 ? '+' : ''}${fmt(diff)}) — ${reason}`)
   renderSuppliers(); renderDash()
   closeModal('mo-suppadj'); saved()
   toast(`✓ Balance adjusted for ${s.name}: ${diff > 0 ? '+' : ''}${fmt(diff)}`, true)
@@ -889,7 +1008,9 @@ window.saveSuppAdjustment = async function() {
 
 window.delStock = async function(id) {
   if(!confirm('Delete product?'))return
+  const p=products.find(x=>x.id===id)
   await sb.from('products').delete().eq('id',id)
+  await auditLog('DELETE', 'Product', p?.code||p?.name, `Product "${p?.name}" deleted`)
   products=products.filter(p=>p.id!==id); renderStock(); renderStockStats(); renderDash(); toast('Deleted')
 }
 // ── INVOICES ──────────────────────────────────────────────
@@ -972,6 +1093,7 @@ window.saveInvoice = async function() {
     delete el('mo-invoice').dataset.editBaseAmt
     btn.disabled=false; btn.textContent='Save invoice'
     el('mo-invoice').querySelector('.mh h3').innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:15px;height:15px;color:var(--acc)"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg> New Sales Invoice'
+    await auditLog('UPDATE', 'Invoice', invData.number, `Invoice ${invData.number} updated — ${cust?.name} — ${fmt(invData.total)} ${cur} — status: ${status}`)
     renderInvoices(); renderCustomers(); renderStock(); renderDash()
     closeModal('mo-invoice'); saved(); toast('✓ Invoice '+invData.number+' updated — confirmed', true); updateBadges()
   } else {
@@ -1027,6 +1149,7 @@ window.saveInvoice = async function() {
         }
       }
     }
+    await auditLog('CREATE', 'Invoice', inv.number, `Invoice ${inv.number} created — ${cust?.name} — ${fmt(total)} ${cur} — status: ${status}`)
     btn.disabled=false; btn.textContent='Save invoice'
     renderInvoices(); renderCustomers(); renderStock(); renderDash()
     closeModal('mo-invoice'); saved(); toast('✓ Invoice '+inv.number+' saved — confirmed in database', true); updateBadges()
@@ -1040,6 +1163,7 @@ window.delInvoice = async function(id) {
   if(le) console.warn('Lines delete error:',le.message)
   const {error}=await sb.from('invoices').delete().eq('id',id)
   if(error) return toast('Delete failed: '+error.message,false)
+  await auditLog('DELETE', 'Invoice', inv.number, `Invoice ${inv.number} deleted — ${inv.customer_name} — ${fmt(inv.total||0)}`)
   invoices=invoices.filter(i=>i.id!==id)
   const c=customers.find(x=>x.id===inv.customer_id)
   if(c){c.totalInvoiced-=inv.base_amount;if(inv.status==='paid')c.totalPaid-=inv.paid_amount;else c.balance-=inv.balance}
@@ -1264,6 +1388,7 @@ window.savePurchase = async function() {
     // Reset modal title
     const h3=el('mo-purchase').querySelector('.mh h3')
     if(h3) h3.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:15px;height:15px;color:var(--acc)"><circle cx="9" cy="21" r="1"/><circle cx="20" cy="21" r="1"/><path d="M1 1h4l2.68 13.39a2 2 0 0 0 2 1.61h9.72a2 2 0 0 0 2-1.61L23 6H6"/></svg> New Purchase Order'
+    await auditLog('UPDATE', 'Purchase', poData.number, `Purchase ${poData.number} updated — ${supp?.name} — ${fmt(poData.total)} ${cur} — status: ${status}`)
     renderPurchases(); renderSuppliers(); renderStock(); renderDash()
     closeModal('mo-purchase'); saved(); toast('✓ Purchase '+poData.number+' updated — confirmed', true); updateBadges()
 
@@ -1302,6 +1427,7 @@ window.savePurchase = async function() {
     }
     purchases.unshift(po)
     if(supp){supp.totalPurchased=(supp.totalPurchased||0)+baseAmt;if(status==='paid')supp.totalPaid=(supp.totalPaid||0)+baseAmt;else supp.owed=(supp.owed||0)+baseAmt}
+    await auditLog('CREATE', 'Purchase', po.number, `Purchase ${po.number} created — ${supp?.name} — ${fmt(total)} ${cur} — status: ${status}`)
     btn.disabled=false; btn.textContent='Save PO'
     renderPurchases(); renderSuppliers(); renderStock(); renderDash()
     closeModal('mo-purchase'); saved()
@@ -1317,6 +1443,7 @@ window.delPurchase = async function(id) {
   if(le) console.warn('Lines delete error:',le.message)
   const {error}=await sb.from('purchases').delete().eq('id',id)
   if(error) return toast('Delete failed: '+error.message,false)
+  await auditLog('DELETE', 'Purchase', po.number, `Purchase ${po.number} deleted — ${po.supplier_name}`)
   purchases=purchases.filter(p=>p.id!==id)
   const s=suppliers.find(x=>x.id===po.supplier_id)
   if(s){s.totalPurchased-=po.base_amount;if(po.status==='paid')s.totalPaid-=po.paid_amount;else s.owed-=po.balance}
@@ -1337,6 +1464,7 @@ window.saveReceipt = async function() {
   if(error)return toast('Error: '+error.message,false)
   receipts.unshift(data)
   if(cust){cust.totalPaid=(cust.totalPaid||0)+baseAmt;cust.balance=Math.max(0,(cust.balance||0)-baseAmt)}
+  await auditLog('CREATE', 'Receipt', data.id?.slice(0,8), `Receipt from ${cust?.name} — ${fmt(amt)} ${cur}`)
   renderReceipts(); renderCustomers(); renderDash(); closeModal('mo-receipt'); saved(); toast('Receipt recorded!')
   ;['rc-amt','rc-note'].forEach(id=>el(id).value='')
 }
@@ -1362,6 +1490,7 @@ window.savePayment = async function() {
   if(error)return toast('Error: '+error.message,false)
   payments.unshift(data)
   if(supp){supp.totalPaid=(supp.totalPaid||0)+baseAmt;supp.owed=Math.max(0,(supp.owed||0)-baseAmt)}
+  await auditLog('CREATE', 'Payment', data.id?.slice(0,8), `Payment to ${supp?.name} — ${fmt(amt)} ${cur}`)
   renderPayments(); renderSuppliers(); renderDash(); closeModal('mo-payment'); saved(); toast('Payment recorded!')
   ;['py-amt','py-note'].forEach(id=>el(id).value='')
 }
@@ -1411,6 +1540,7 @@ window.saveExpense = async function() {
     if(error)return toast('Error: '+error.message,false)
     expenses.unshift(data)
   }
+  await auditLog(editId?'UPDATE':'CREATE', 'Expense', desc, `Expense "${desc}" ${editId?'updated':'created'} — ${fmt(amt)} ${cur}`)
   renderExpenses(); renderDash(); closeModal('mo-expense'); saved(); toast(editId?'Expense updated':'Expense saved')
   ;['ex-desc','ex-payee','ex-amt'].forEach(id=>el(id).value='')
   el('mo-expense').querySelector('.mf button:last-child').textContent='Save expense'
@@ -2547,7 +2677,25 @@ async function loadAll() {
 }
 
 el('dash-date').textContent=new Date().toLocaleDateString('en-US',{weekday:'long',year:'numeric',month:'long',day:'numeric'})
-loadAll()
+
+async function initApp() {
+  await loadAll()
+}
+
+// ── BOOT: check session, show login or app ─────────────────
+;(function boot(){
+  const sess = getSession()
+  if(sess && sess.username) {
+    currentUser = sess
+    el('login-screen').style.display = 'none'
+    el('app-main').style.display = 'flex'
+    updateUserBadge()
+    initApp()
+  } else {
+    el('login-screen').style.display = 'flex'
+    el('app-main').style.display = 'none'
+  }
+})()
 window.editPurchase = async function(id) {
   const po = purchases.find(p=>p.id===id)
   if(!po) return toast('Purchase order not found', false)
