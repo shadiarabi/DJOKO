@@ -24,12 +24,14 @@ window.doLogin = async function() {
   const password = el('login-pass')?.value?.trim()
   const errEl = el('login-err')
   if(!username || !password) { if(errEl) errEl.textContent='Enter username and password'; return }
+  const btn = document.querySelector('#login-screen button')
+  if(btn) { btn.disabled=true; btn.textContent='Signing in…' }
   const {data, error} = await sb.from('app_users').select('username,display_name,role').eq('username', username).eq('password_hash', password).single()
+  if(btn) { btn.disabled=false; btn.textContent='Sign In →' }
   if(error || !data) { if(errEl) errEl.textContent='Wrong username or password'; return }
   currentUser = data
   saveSession(data)
   el('login-screen').style.display = 'none'
-  el('app-main').style.display = 'flex'
   updateUserBadge()
   await initApp()
 }
@@ -38,7 +40,6 @@ window.doLogout = function() {
   clearSession()
   currentUser = null
   el('login-screen').style.display = 'flex'
-  el('app-main').style.display = 'none'
   if(el('login-pass')) el('login-pass').value = ''
   if(el('login-err')) el('login-err').textContent = ''
 }
@@ -2688,12 +2689,10 @@ async function initApp() {
   if(sess && sess.username) {
     currentUser = sess
     el('login-screen').style.display = 'none'
-    el('app-main').style.display = 'flex'
     updateUserBadge()
     initApp()
   } else {
     el('login-screen').style.display = 'flex'
-    el('app-main').style.display = 'none'
   }
 })()
 window.editPurchase = async function(id) {
