@@ -49,10 +49,59 @@ function updateUserBadge() {
   if(badge && currentUser) badge.textContent = '👤 ' + currentUser.display_name
 }
 
+// ── FIFO STOCK VALUATION ──────────────────────────────────
+async function fetchAllRows(table, cols) {
+  let all=[], from=0
+  while(true){
+    const {data,error}=await sb.from(table).select(cols).range(from,from+999)
+    if(error||!data) break
+    all=all.concat(data)
+    if(data.length<1000) break
+    from+=1000
+  }
+  return all
+}
+function stockVal(p){ return p.stock_value!=null ? p.stock_value : (parseFloat(p.qty)||0)*(parseFloat(p.cost_price)||0) }
+function stockAvg(p){ const q=parseFloat(p.qty)||0; return (p.stock_value!=null && q>0) ? p.stock_value/q : (parseFloat(p.cost_price)||0) }
+async function computeStockValuation() {
+  try {
+    const [pls, ils, pos] = await Promise.all([
+      fetchAllRows('purchase_lines','product_id,qty,unit_cost,purchase_id'),
+      fetchAllRows('invoice_lines','product_id,qty'),
+      fetchAllRows('purchases','id,date')
+    ])
+    const poDate={}; pos.forEach(x=>poDate[x.id]=x.date||'')
+    const soldBy={}; ils.forEach(l=>{ if(l.product_id) soldBy[l.product_id]=(soldBy[l.product_id]||0)+(parseFloat(l.qty)||0) })
+    const layersBy={}; pls.forEach(l=>{ if(l.product_id && poDate[l.purchase_id]!==undefined) (layersBy[l.product_id]=layersBy[l.product_id]||[]).push({date:poDate[l.purchase_id],qty:parseFloat(l.qty)||0,cost:parseFloat(l.unit_cost)||0}) })
+    products.forEach(p=>{
+      const stock=parseFloat(p.qty)||0
+      const layers=(layersBy[p.id]||[]).sort((a,b)=>a.date<b.date?-1:a.date>b.date?1:0)
+      if(!layers.length){ p.stock_value=null; return }
+      // FIFO: sold units consume the oldest layers first
+      let sold=soldBy[p.id]||0
+      const left=[]
+      for(const L of layers){
+        const used=Math.min(sold,L.qty); sold-=used
+        if(L.qty-used>0) left.push({qty:L.qty-used,cost:L.cost})
+      }
+      // cap to real stock, keeping the newest layers
+      let need=stock, val=0
+      for(let i=left.length-1;i>=0 && need>0;i--){ const q=Math.min(left[i].qty,need); val+=q*left[i].cost; need-=q }
+      if(need>0) val+=need*(parseFloat(p.cost_price)||0) // units with no purchase record
+      p.stock_value=val
+    })
+  } catch(e){ console.warn('Valuation failed, using cost_price:', e) }
+}
+window.refreshValuation = async function(){
+  await computeStockValuation()
+  try{ renderStock(); renderStockStats(); renderDash() }catch(e){}
+}
+
 // ── AUDIT LOG ─────────────────────────────────────────────
 let auditLogs = []
 
 async function auditLog(action, entity, entityRef, details, oldVal=null, newVal=null) {
+  if(['Invoice','Purchase','Product','StockAdjustment'].includes(entity)) setTimeout(()=>window.refreshValuation(),300)
   if(!currentUser) return
   const entry = {
     user_name: currentUser.display_name,
@@ -1578,14 +1627,14 @@ function renderStock() {
   if(!products.length){tb.innerHTML=erow(11,'No products yet');return}
   // Build product rows
   const rows = products.map(p=>{
-    const m=p.sell_price>0?Math.round((p.sell_price-p.cost_price)/p.sell_price*100):0
+    const m=p.sell_price>0?Math.round((p.sell_price-stockAvg(p))/p.sell_price*100):0
     return `<tr>
       <td><code style="background:#F3F4F6;padding:2px 5px;border-radius:3px;font-size:10px">${p.code}</code></td>
       <td><strong>${p.name}</strong></td><td>${p.category}</td>
       <td style="font-weight:700;color:${p.qty<=p.reorder_level?'var(--red)':'var(--txt)'}">${p.qty} ${p.uom}</td>
       <td style="color:var(--tx2)">${p.reorder_level}</td>
-      <td>${fmt(p.cost_price)}</td><td>${fmt(p.sell_price)}</td>
-      <td style="font-weight:700">${fmt(p.qty*p.cost_price)}</td>
+      <td>${fmt(stockAvg(p))}</td><td>${fmt(p.sell_price)}</td>
+      <td style="font-weight:700">${fmt(stockVal(p))}</td>
       <td style="color:${m>=30?'var(--grn)':m>=10?'var(--org)':'var(--red)'};font-weight:700">${m}%</td>
       <td>${skb(p.qty,p.reorder_level)}</td>
       <td style="white-space:nowrap">${editBtn(`editStock('${p.id}')`)} ${delBtn(`delStock('${p.id}')`)}</td>
@@ -1593,7 +1642,7 @@ function renderStock() {
   }).join('')
   // Totals row
   const totalQty = products.reduce((a,p)=>a+p.qty,0)
-  const totalCostVal = products.reduce((a,p)=>a+(p.qty*p.cost_price),0)
+  const totalCostVal = products.reduce((a,p)=>a+stockVal(p),0)
   const totalRetailVal = products.reduce((a,p)=>a+(p.qty*p.sell_price),0)
   const totalsRow = `<tr style="background:#F0FDF4;font-weight:700;border-top:2px solid var(--grn)">
     <td colspan="3" style="padding:9px 11px;color:var(--grn)">TOTAL STOCK</td>
@@ -1609,7 +1658,7 @@ function renderStock() {
 }
 function renderStockStats() {
   el('sk-n').textContent=products.length
-  el('sk-v').textContent=fmt(products.reduce((a,p)=>a+p.qty*p.cost_price,0))
+  el('sk-v').textContent=fmt(products.reduce((a,p)=>a+stockVal(p),0))
   el('sk-r').textContent=fmt(products.reduce((a,p)=>a+p.qty*p.sell_price,0))
   el('sk-l').textContent=products.filter(p=>p.qty<=p.reorder_level&&p.qty>0).length
 }
@@ -1777,7 +1826,7 @@ function renderDash() {
   const net=rev-cogs-exp
   const recv=customers.reduce((a,c)=>a+(c.balance||0),0)
   const pay=suppliers.reduce((a,s)=>a+(s.owed||0),0)
-  const stk=products.reduce((a,p)=>a+p.qty*p.cost_price,0)
+  const stk=products.reduce((a,p)=>a+stockVal(p),0)
   const ov=invoices.filter(i=>i.due_date<td()&&i.status!=='paid').length
   el('k-rev').textContent=fmt(rev); el('k-net').textContent=fmt(net)
   el('k-net').className='kval '+(net>=0?'g':'r')
@@ -1835,7 +1884,7 @@ function renderReports() {
   const gross=rev-cogs; const net=gross-exp
   const recv=customers.reduce((a,c)=>a+(c.balance||0),0)
   const pay=suppliers.reduce((a,s)=>a+(s.owed||0),0)
-  const stk=products.reduce((a,p)=>a+p.qty*p.cost_price,0)
+  const stk=products.reduce((a,p)=>a+stockVal(p),0)
   const cash=receipts.reduce((a,r)=>a+r.base_amount,0)-payments.reduce((a,p)=>a+p.base_amount,0)
   const ta=stk+recv+Math.max(0,cash); const eq=ta-pay
   const rr=(lbl,val,lvl,cls)=>`<tr style="${lvl===0?'background:#F9FAFB;font-weight:700':''}"><td style="padding:8px 14px;padding-left:${14+lvl*18}px">${lbl}</td><td style="text-align:right;padding:8px 14px;color:${cls||'var(--txt)'}">${val===null?'':fmt(val)}</td></tr>`
@@ -2047,7 +2096,7 @@ window.printReport = function() {
   const gross=rev-cogs; const net=gross-exp
   const recv=customers.reduce((a,c)=>a+(c.balance||0),0)
   const pay=suppliers.reduce((a,s)=>a+(s.owed||0),0)
-  const stk=products.reduce((a,p)=>a+p.qty*p.cost_price,0)
+  const stk=products.reduce((a,p)=>a+stockVal(p),0)
   const cash=receipts.reduce((a,r)=>a+r.base_amount,0)-payments.reduce((a,p)=>a+p.base_amount,0)
   const ta=stk+recv+Math.max(0,cash); const eq=ta-pay
   doc.setFont('helvetica','bold'); doc.setFontSize(10); doc.setTextColor(37,99,235)
@@ -2500,7 +2549,7 @@ window.runPeriodAnalysis = async function() {
 
 window.exportCSV = function() {
   const h='Code,Product,Category,Qty,Cost,Price,Value\n'
-  const r=products.map(p=>`"${p.code}","${p.name}","${p.category}",${p.qty},${p.cost_price},${p.sell_price},${p.qty*p.cost_price}`).join('\n')
+  const r=products.map(p=>`"${p.code}","${p.name}","${p.category}",${p.qty},${stockAvg(p).toFixed(2)},${p.sell_price},${stockVal(p).toFixed(2)}`).join('\n')
   const a=document.createElement('a'); a.href='data:text/csv;charset=utf-8,'+encodeURIComponent(h+r); a.download='DJOKO_Inventory.csv'; a.click()
   toast('CSV exported')
 }
@@ -2666,6 +2715,7 @@ async function loadAll() {
     invoices=inv.data||[]; purchases=po.data||[]; receipts=rc.data||[]; payments=py.data||[]; expenses=ex.data||[]
     stockAdjustments=adj.data||[]; supplierAdjustments=sadj.data||[]; inventoryBatches=batches.data||[]
     await computeBalances()
+    await computeStockValuation()
     renderAll(); updateBadges()
     toast('Connected! '+customers.length+' customers, '+invoices.length+' invoices')
     checkStockConsistency() // runs async, updates banner when ready
